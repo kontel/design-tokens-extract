@@ -1,74 +1,64 @@
 import { type NextRequest, NextResponse } from "next/server"
-import { anthropic } from "@ai-sdk/anthropic"
+import { openai } from "@ai-sdk/openai"
 import { generateObject } from "ai"
 import { z } from "zod"
 
-// Define the schema for design tokens
+// Define the schema for design tokens with more flexibility
 const DesignTokensSchema = z.object({
-  variables: z.object({
-    // Typography
-    fontFamily: z.string().optional(),
-    headerFontFamily: z.string().optional(),
-    buttonFontFamily: z.string().optional(),
-    formLabelFontSize: z.string().optional(),
-    formLabelLineHeight: z.string().optional(),
-    formLabelFontWeight: z.string().optional(),
-    buttonFontWeight: z.string().optional(),
-    buttonFontSize: z.string().optional(),
-    buttonLineHeight: z.string().optional(),
-    buttonTextTransform: z.string().optional(),
-    buttonLetterSpacing: z.string().optional(),
-
-    // Colors
-    backgroundColor: z.string().optional(),
-    foregroundColor: z.string().optional(),
-    primaryColor: z.string().optional(),
-    primaryHoverColor: z.string().optional(),
-    primaryActiveColor: z.string().optional(),
-    primaryForegroundColor: z.string().optional(),
-    secondaryColor: z.string().optional(),
-    destructiveColor: z.string().optional(),
-    destructiveAccentColor: z.string().optional(),
-    informativeColor: z.string().optional(),
-    informativeAccentColor: z.string().optional(),
-    warningColor: z.string().optional(),
-    warningAccentColor: z.string().optional(),
-    successColor: z.string().optional(),
-    successAccentColor: z.string().optional(),
-    mutedColor: z.string().optional(),
-    mutedForegroundColor: z.string().optional(),
-    cardColor: z.string().optional(),
-    cardForegroundColor: z.string().optional(),
-    popoverColor: z.string().optional(),
-    popoverForegroundColor: z.string().optional(),
-    alertColor: z.string().optional(),
-    alertForegroundColor: z.string().optional(),
-    accentColor: z.string().optional(),
-    accentForegroundColor: z.string().optional(),
-    borderColor: z.string().optional(),
-    inputColor: z.string().optional(),
-    inputBorderColor: z.string().optional(),
-    ringColor: z.string().optional(),
-
-    // Spacing and Layout
-    spacingUnit: z.string().optional(),
-    borderRadius: z.string().optional(),
-    inputBorderRadius: z.string().optional(),
-    buttonBorderRadius: z.string().optional(),
-    zIndexOverlay: z.number().optional(),
-
-    // Component-specific
-    primaryBorderWidth: z.string().optional(),
-    secondaryBorderWidth: z.string().optional(),
-    destructiveBorderWidth: z.string().optional(),
-    primaryButtonFontWeight: z.string().optional(),
-    secondaryButtonFontWeight: z.string().optional(),
-    destructiveButtonFontWeight: z.string().optional(),
-    shiftButtonOnActive: z.boolean().optional(),
-  }),
+  variables: z
+    .record(z.any())
+    .refine((data) => typeof data === "object" && data !== null, { message: "Variables must be an object" }),
 })
 
-// Removed takeScreenshot function
+async function takeScreenshot(url: string): Promise<string> {
+  try {
+    // Using a screenshot service API
+    const screenshotUrl = `https://api.screenshotone.com/take?access_key=demo&url=${encodeURIComponent(url)}&viewport_width=1200&viewport_height=800&device_scale_factor=1&format=png&cache=false`
+    return screenshotUrl
+  } catch (error) {
+    console.error("Screenshot error:", error)
+    return ""
+  }
+}
+
+function sanitizeHtml(html: string): string {
+  // Remove script tags and their content
+  html = html.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
+
+  // Remove style tags but keep their content for analysis
+  const styleMatches = html.match(/<style[^>]*>([\s\S]*?)<\/style>/gi)
+  let styles = ""
+  if (styleMatches) {
+    styles = styleMatches
+      .map((match) => {
+        const content = match.replace(/<\/?style[^>]*>/gi, "")
+        return content
+      })
+      .join("\n")
+  }
+
+  // Remove comments
+  html = html.replace(/<!--[\s\S]*?-->/g, "")
+
+  // Extract and clean head content
+  const headMatch = html.match(/<head[^>]*>([\s\S]*?)<\/head>/i)
+  let headContent = ""
+  if (headMatch) {
+    headContent = headMatch[1].replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "").replace(/<!--[\s\S]*?-->/g, "")
+  }
+
+  // Extract and clean body content (first 3000 chars to avoid token limits)
+  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
+  let bodyContent = ""
+  if (bodyMatch) {
+    bodyContent = bodyMatch[1]
+      .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .substring(0, 3000)
+  }
+
+  return `STYLES:\n${styles}\n\nHEAD:\n${headContent}\n\nBODY (first 3000 chars):\n${bodyContent}`
+}
 
 async function fetchWebsiteContent(url: string): Promise<string> {
   try {
@@ -84,24 +74,7 @@ async function fetchWebsiteContent(url: string): Promise<string> {
     }
 
     const html = await response.text()
-
-    // Extract relevant parts of the HTML (head, styles, etc.)
-    const headMatch = html.match(/<head[^>]*>([\s\S]*?)<\/head>/i)
-    const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
-
-    let extractedContent = ""
-
-    if (headMatch) {
-      extractedContent += `HEAD SECTION:\n${headMatch[1]}\n\n`
-    }
-
-    if (bodyMatch) {
-      // Get first 5000 characters of body to avoid token limits
-      const bodyContent = bodyMatch[1].substring(0, 5000)
-      extractedContent += `BODY SECTION (first 5000 chars):\n${bodyContent}\n\n`
-    }
-
-    return extractedContent
+    return sanitizeHtml(html)
   } catch (error) {
     console.error("Fetch error:", error)
     throw new Error("Failed to fetch website content")
@@ -110,7 +83,7 @@ async function fetchWebsiteContent(url: string): Promise<string> {
 
 export async function POST(request: NextRequest) {
   try {
-    const { url } = await request.json()
+    const { url, useScreenshot } = await request.json()
 
     if (!url) {
       return NextResponse.json({ error: "URL is required" }, { status: 400 })
@@ -123,76 +96,173 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Invalid URL format" }, { status: 400 })
     }
 
-    // Fetch content (removed screenshot)
+    // Fetch content and optionally screenshot
     const websiteContent = await fetchWebsiteContent(url)
+    let screenshotUrl = ""
 
-    // Generate design tokens using AI
-    const result = await generateObject({
-      model: anthropic("claude-sonnet-4-20250514"), // Updated model name
-      system: `You are a design system expert specializing in extracting design tokens from websites. Your task is to analyze website content and extract comprehensive design tokens that match the EBThemeVariables specification.
+    if (useScreenshot) {
+      screenshotUrl = await takeScreenshot(url)
+    }
 
-IMPORTANT GUIDELINES:
-1. Analyze the provided website HTML/CSS content carefully
-2. Extract actual values used in the website, not generic defaults
-3. Convert all colors to Hexadecimal format (e.g., "#RRGGBB")
-4. Use rem units for sizes when possible (e.g., "0.875rem")
-5. Only include tokens that you can confidently identify from the content
-6. If a token cannot be determined, omit it rather than guessing
-
-DESIGN TOKEN CATEGORIES TO EXTRACT:
-
-TYPOGRAPHY TOKENS:
-- fontFamily: Primary font stack (look for font-family in CSS or web fonts)
-- headerFontFamily: Font used for headings (h1-h6)
-- buttonFontFamily: Font used for buttons
-- formLabelFontSize: Size of form labels
-- buttonFontWeight: Weight of button text
-- buttonFontSize: Size of button text
-
-COLOR TOKENS:
-- backgroundColor: Main page background color
-- foregroundColor: Primary text color
-- primaryColor: Main brand/accent color (often used for CTAs)
-- secondaryColor: Secondary UI color
-- borderColor: Color used for borders and dividers
-- inputColor: Background color of form inputs
-- inputBorderColor: Border color of form inputs
-- mutedColor: Subtle background colors
-- mutedForegroundColor: Subtle text colors
-
-SPACING & LAYOUT TOKENS:
-- borderRadius: Corner rounding used throughout
-- spacingUnit: Base spacing unit (often 4px or 0.25rem)
-
-Focus on extracting tokens that are actually visible and used in the website design. Be precise and only include values you can confidently identify.`,
-      prompt: `Analyze this website content and extract design tokens:
+    // Prepare the prompt content
+    let promptContent = `Analyze this website content and extract design tokens:
 
 URL: ${url}
 
 WEBSITE CONTENT:
-${websiteContent}
+${websiteContent}`
+
+    if (useScreenshot && screenshotUrl) {
+      promptContent += `
+
+SCREENSHOT: Available for visual reference`
+    }
+
+    promptContent += `
 
 Extract design tokens that match the EBThemeVariables specification. Focus on:
 1. Typography (fonts, sizes, weights)
-2. Colors (backgrounds, text, accents, borders)
+2. Colors (backgrounds, text, accents, borders)  
 3. Spacing and layout (border radius, spacing units)
 4. Component-specific styling
 
-Return only tokens you can confidently identify from the actual website content.`,
+IMPORTANT: Only use these exact variable names - do not create new ones:
+- Typography: fontFamily, headerFontFamily, buttonFontFamily, formLabelFontSize, formLabelLineHeight, formLabelFontWeight, buttonFontWeight, buttonFontSize, buttonLineHeight, buttonTextTransform, buttonLetterSpacing
+- Colors: backgroundColor, foregroundColor, primaryColor, primaryHoverColor, primaryActiveColor, primaryForegroundColor, secondaryColor, destructiveColor, destructiveAccentColor, informativeColor, informativeAccentColor, warningColor, warningAccentColor, successColor, successAccentColor, mutedColor, mutedForegroundColor, cardColor, cardForegroundColor, popoverColor, popoverForegroundColor, alertColor, alertForegroundColor, accentColor, accentForegroundColor, borderColor, inputColor, inputBorderColor, ringColor
+- Spacing: spacingUnit, borderRadius, inputBorderRadius, buttonBorderRadius, zIndexOverlay
+- Component: primaryBorderWidth, secondaryBorderWidth, destructiveBorderWidth, primaryButtonFontWeight, secondaryButtonFontWeight, destructiveButtonFontWeight, shiftButtonOnActive
+
+Return only tokens you can confidently identify from the actual website content using ONLY the variable names listed above.
+
+RETURN FORMAT:
+{
+  "variables": {
+    "fontFamily": "string value or omit",
+    "primaryColor": "#hexcolor or omit",
+    "backgroundColor": "#hexcolor or omit"
+    // ... other approved tokens only
+  }
+}`
+
+    // Generate design tokens using AI
+    const messages = [
+      {
+        role: "user" as const,
+        content:
+          useScreenshot && screenshotUrl
+            ? [
+                { type: "text" as const, text: promptContent },
+                { type: "image" as const, image: screenshotUrl },
+              ]
+            : promptContent,
+      },
+    ]
+
+    console.log("Sending request to OpenAI...")
+
+    const result = await generateObject({
+      model: openai("gpt-5-mini"),
+      system: `You are a design system expert specializing in extracting design tokens from websites. 
+
+CRITICAL: You must respond with a JSON object that has this exact structure and ONLY these allowed variables:
+
+{
+  "variables": {
+    // TYPOGRAPHY TOKENS (only these are allowed):
+    "fontFamily": "string",
+    "headerFontFamily": "string", 
+    "buttonFontFamily": "string",
+    "formLabelFontSize": "string",
+    "formLabelLineHeight": "string",
+    "formLabelFontWeight": "string",
+    "buttonFontWeight": "string",
+    "buttonFontSize": "string", 
+    "buttonLineHeight": "string",
+    "buttonTextTransform": "string",
+    "buttonLetterSpacing": "string",
+
+    // COLOR TOKENS (only these are allowed):
+    "backgroundColor": "string",
+    "foregroundColor": "string",
+    "primaryColor": "string",
+    "primaryHoverColor": "string",
+    "primaryActiveColor": "string", 
+    "primaryForegroundColor": "string",
+    "secondaryColor": "string",
+    "destructiveColor": "string",
+    "destructiveAccentColor": "string",
+    "informativeColor": "string",
+    "informativeAccentColor": "string",
+    "warningColor": "string",
+    "warningAccentColor": "string",
+    "successColor": "string",
+    "successAccentColor": "string",
+    "mutedColor": "string",
+    "mutedForegroundColor": "string",
+    "cardColor": "string",
+    "cardForegroundColor": "string",
+    "popoverColor": "string",
+    "popoverForegroundColor": "string",
+    "alertColor": "string",
+    "alertForegroundColor": "string",
+    "accentColor": "string",
+    "accentForegroundColor": "string",
+    "borderColor": "string",
+    "inputColor": "string",
+    "inputBorderColor": "string",
+    "ringColor": "string",
+
+    // SPACING & LAYOUT TOKENS (only these are allowed):
+    "spacingUnit": "string",
+    "borderRadius": "string",
+    "inputBorderRadius": "string",
+    "buttonBorderRadius": "string",
+    "zIndexOverlay": "number",
+
+    // COMPONENT-SPECIFIC TOKENS (only these are allowed):
+    "primaryBorderWidth": "string",
+    "secondaryBorderWidth": "string", 
+    "destructiveBorderWidth": "string",
+    "primaryButtonFontWeight": "string",
+    "secondaryButtonFontWeight": "string",
+    "destructiveButtonFontWeight": "string",
+    "shiftButtonOnActive": "boolean"
+  }
+}
+
+STRICT RULES:
+1. DO NOT create any variables not listed above
+2. DO NOT use variables like "focusOutlineColor", "pillCtaBorderWidth", "headerHeight", "fontSizeXs", etc.
+3. Only use the exact variable names from the list above
+4. Convert all colors to Hexadecimal format (e.g., "#RRGGBB")
+5. Use rem units for sizes when possible (e.g., "0.875rem")
+6. Only include tokens that you can confidently identify from the content
+7. If a token cannot be determined, omit it entirely
+8. Do not include any explanatory text, only return the JSON object
+
+FORBIDDEN: Any variable names not in the approved list above will be rejected.`,
+      messages,
       schema: DesignTokensSchema,
-      maxRetries: 2,
+      maxRetries: 3,
     })
+
+    console.log("OpenAI response received:", result.object)
 
     return NextResponse.json({
       tokens: result.object,
-      // Removed screenshotUrl from response
       url,
     })
   } catch (error) {
     console.error("API Error:", error)
 
+    // More detailed error logging
     if (error instanceof Error) {
-      return NextResponse.json({ error: error.message }, { status: 500 })
+      console.error("Error details:", {
+        message: error.message,
+        stack: error.stack,
+        name: error.name,
+      })
+      return NextResponse.json({ error: `${error.name}: ${error.message}` }, { status: 500 })
     }
 
     return NextResponse.json({ error: "An unexpected error occurred" }, { status: 500 })
